@@ -9,10 +9,13 @@
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH
 
 PROG=$(basename "$0")
-CDN_URL=https://cdn.teleport.dev
+CDN_URL=${INSTALLTELMAC_CDN_URL:-https://cdn.teleport.dev}
+CDN_URL=${CDN_URL%/}
 # The download page embeds the official list of releases, grouped by major
 # version. GitHub releases and tags lag behind it, so they aren't used.
-RELEASES_URL=https://goteleport.com/download/
+RELEASES_URL=${INSTALLTELMAC_RELEASES_URL:-https://goteleport.com/download/}
+# optional whitespace, used in the JSON patterns
+S='[[:space:]]*'
 
 enterprise=true
 edition_set=false
@@ -22,6 +25,7 @@ proxy=""
 version=""
 mode=""          # install, interactive or check
 dry_run=false
+WORKDIR=""
 
 usage() {
   cat <<EOF
@@ -57,6 +61,12 @@ profile.
 
 Older forms still work: -e true|false, -c true|false, -i true|false.
 
+Environment:
+  INSTALLTELMAC_RELEASES_URL  page to read the release list from
+                              (default https://goteleport.com/download/)
+  INSTALLTELMAC_CDN_URL       where to download packages from
+                              (default https://cdn.teleport.dev)
+
 Installing a .pkg needs sudo.
 EOF
 }
@@ -66,10 +76,25 @@ die() {
   exit 1
 }
 
+warn() {
+  echo "Warning: $*" >&2
+}
+
 usage_error() {
   echo "$PROG: $*" >&2
   echo "Run '$PROG --help' for usage." >&2
   exit 2
+}
+
+# ask VAR PROMPT: read a line into VAR. At end of input (Ctrl-D, or a closed
+# pipe) stop, rather than carry on as if the default had been chosen.
+ask() {
+  local __reply
+  if ! read -r -p "$2" __reply; then
+    echo ""
+    die "no answer (end of input), so stopping"
+  fi
+  printf -v "$1" '%s' "$__reply"
 }
 
 is_bool() {
@@ -190,7 +215,7 @@ elif [ -n "$version" ] && [ -n "$proxy" ]; then
 elif [ -n "$version" ] || [ -n "$proxy" ]; then
   mode=install
 elif [ -t 0 ] && [ -t 1 ]; then
-  read -r -p "No version given. Check your installed Teleport and see the upgrades available? [Y/n] " answer
+  ask answer "No version given. Check your installed Teleport and see the upgrades available? [Y/n] "
   case $answer in
     [nN]*)
       echo ""
@@ -211,6 +236,70 @@ fi
 for BINARY in curl shasum; do
   check_exists "$BINARY" || die "$BINARY must be installed, it was not found"
 done
+
+# Everything downloaded goes here, and it's removed however the script ends.
+tmproot=${TMPDIR:-/tmp}
+WORKDIR=$(mktemp -d "${tmproot%/}/installtelmac.XXXXXX") || die "couldn't create a temporary directory in $tmproot"
+trap 'rm -rf "$WORKDIR"' EXIT
+trap 'echo ""; exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------------------
+# Downloads
+# ---------------------------------------------------------------------------
+
+# a hint for a curl exit code, or nothing
+curl_hint() {
+  case $1 in
+    5|6) echo "check the host name, DNS and your network connection" ;;
+    7) echo "the server refused the connection or can't be reached" ;;
+    18|56) echo "the connection dropped part way through" ;;
+    23) echo "couldn't write the file; check free disk space" ;;
+    35|51|53|54|58|59|60|77|80|83|90|91)
+      echo "TLS problem: the certificate may not be trusted, or something on the network is intercepting HTTPS" ;;
+  esac
+}
+
+# a readable reason for a failed curl, from the message it wrote to
+# $WORKDIR/curl.err plus a hint
+curl_reason() {
+  local msg hint
+  msg=$(sed -n 's/^curl: ([0-9]*) //p' "$WORKDIR/curl.err" 2>/dev/null | tail -1)
+  [ -n "$msg" ] || msg="curl exit code $1"
+  hint=$(curl_hint "$1")
+  if [ -n "$hint" ]; then
+    echo "$msg ($hint)"
+  else
+    echo "$msg"
+  fi
+}
+
+# http_get URL FILE [MAX_SECONDS]: fetch a small file, retrying transient
+# failures. On failure returns 1 and sets HTTP_ERROR, plus HTTP_CODE when
+# the server answered with an error status.
+http_get() {
+  local rc
+  HTTP_ERROR=""
+  : > "$WORKDIR/curl.err"
+  HTTP_CODE=$(curl -sS -L --connect-timeout 10 --max-time "${3:-30}" --retry 2 --retry-delay 1 \
+    -o "$2" -w '%{http_code}' "$1" 2>"$WORKDIR/curl.err")
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    HTTP_CODE=""
+    HTTP_ERROR=$(curl_reason $rc)
+    return 1
+  fi
+  case $HTTP_CODE in
+    2??) return 0 ;;
+  esac
+  HTTP_ERROR="HTTP $HTTP_CODE"
+  return 1
+}
+
+# the first N printable characters of a file, for error messages
+file_start() {
+  head -c "${2:-80}" "$1" 2>/dev/null | tr '\r\n\t' '   ' | tr -cd '[:print:]'
+}
 
 # ---------------------------------------------------------------------------
 # Versions
@@ -256,18 +345,76 @@ extract_version() {
   printf '%s\n' "$1" | LC_ALL=C grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+[-.0-9A-Za-z]*' | head -1 | sed 's/^v//'
 }
 
-# Sets RELEASES (stable versions, one per line, oldest first), LATEST and
-# SUPPORTED_MAJORS (e.g. "19 18").
+# Reads the release list from the download page. Sets RELEASES (stable
+# versions, one per line, oldest first), LATEST and SUPPORTED_MAJORS
+# (e.g. "19 18"). On failure returns 1 and sets RELEASES_ERROR.
 fetch_releases() {
-  local page meta
-  page=$(curl -fsSL --max-time 30 "$RELEASES_URL" 2>/dev/null) || return 1
-  meta=$(printf '%s' "$page" | LC_ALL=C grep -oE '"versionMetadata":\{("[A-Za-z]+":(\{[^}]*\}|\[[^]]*\]|"[^"]*"),?)+\}' | head -1)
-  [ -n "$meta" ] || return 1
-  LATEST=$(printf '%s' "$meta" | LC_ALL=C grep -oE '"latest":"[^"]*"' | cut -d'"' -f4)
-  SUPPORTED_MAJORS=$(printf '%s' "$meta" | LC_ALL=C grep -oE '"supportedMajors":\[[^]]*\]' | LC_ALL=C grep -oE '[0-9]+' | tr '\n' ' ')
-  SUPPORTED_MAJORS=${SUPPORTED_MAJORS% }
-  RELEASES=$(printf '%s' "$meta" | LC_ALL=C grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | tr -d '"' | sort -u -t. -k1,1n -k2,2n -k3,3n)
-  [ -n "$RELEASES" ]
+  local page=$WORKDIR/download.html flat meta versions_json page_latest found nm majors
+  RELEASES=""
+  LATEST=""
+  SUPPORTED_MAJORS=""
+  RELEASES_ERROR=""
+
+  if ! http_get "$RELEASES_URL" "$page" 30; then
+    case $HTTP_CODE in
+      403|429|503)
+        RELEASES_ERROR="$RELEASES_URL answered $HTTP_ERROR. The site may be rate limiting or blocking scripted requests; try again later." ;;
+      ?*)
+        RELEASES_ERROR="$RELEASES_URL answered $HTTP_ERROR." ;;
+      *)
+        RELEASES_ERROR="couldn't download $RELEASES_URL: $HTTP_ERROR." ;;
+    esac
+    return 1
+  fi
+  if [ ! -s "$page" ]; then
+    RELEASES_ERROR="$RELEASES_URL returned an empty page."
+    return 1
+  fi
+
+  # The data is minified JSON in the page, but don't rely on it being on one line.
+  flat=$(tr '\r\n\t' '   ' < "$page")
+  meta=$(printf '%s' "$flat" | LC_ALL=C grep -oE "\"versionMetadata\"$S:$S\{($S\"[A-Za-z]+\"$S:$S(\{[^}]*\}|\[[^]]*\]|\"[^\"]*\")$S,?)+$S\}" | head -1)
+  if [ -z "$meta" ]; then
+    if printf '%s' "$flat" | LC_ALL=C grep -q 'versionMetadata'; then
+      RELEASES_ERROR="couldn't parse the release list on $RELEASES_URL: its versionMetadata isn't in the format this script expects. The page may have changed."
+    elif printf '%s' "$flat" | LC_ALL=C grep -q '__NEXT_DATA__'; then
+      RELEASES_ERROR="couldn't find the release list on $RELEASES_URL: the page no longer has the versionMetadata data this script reads. The page may have changed."
+    else
+      RELEASES_ERROR="$RELEASES_URL doesn't look like the Teleport download page (it starts: $(file_start "$page" 60)). A proxy, VPN or captive portal may have answered instead."
+    fi
+    return 1
+  fi
+
+  versions_json=$(printf '%s' "$meta" | LC_ALL=C grep -oE "\"versions\"$S:$S\{[^}]*\}" | head -1)
+  if [ -z "$versions_json" ]; then
+    RELEASES_ERROR="couldn't parse the release list on $RELEASES_URL: versionMetadata has no versions."
+    return 1
+  fi
+  RELEASES=$(printf '%s' "$versions_json" | LC_ALL=C grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | tr -d '"' | sort -u -t. -k1,1n -k2,2n -k3,3n)
+  if [ -z "$RELEASES" ]; then
+    RELEASES_ERROR="couldn't parse the release list on $RELEASES_URL: its versions list has no release versions in it."
+    return 1
+  fi
+  LATEST=$(printf '%s\n' "$RELEASES" | tail -1)
+
+  page_latest=$(printf '%s' "$meta" | LC_ALL=C grep -oE "\"latest\"$S:$S\"[^\"]*\"" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+  if [ -n "$page_latest" ] && [ "$page_latest" != "$LATEST" ]; then
+    warn "the download page says the latest release is $page_latest, but the newest version it lists is $LATEST. Using $LATEST."
+  fi
+
+  # keep only supported majors that have releases in the list
+  majors=$(printf '%s\n' "$RELEASES" | cut -d. -f1 | sort -un | tr '\n' ' ')
+  found=$(printf '%s' "$meta" | LC_ALL=C grep -oE "\"supportedMajors\"$S:$S\[[^]]*\]" | head -1 | LC_ALL=C grep -oE '[0-9]+')
+  for nm in $found; do
+    case " $majors" in
+      *" $nm "*) SUPPORTED_MAJORS="${SUPPORTED_MAJORS:+$SUPPORTED_MAJORS }$nm" ;;
+      *) warn "the download page lists v$nm as supported, but has no v$nm releases. Ignoring it." ;;
+    esac
+  done
+  if [ -z "$SUPPORTED_MAJORS" ]; then
+    warn "the download page doesn't say which major versions are supported, so every newer major is listed."
+  fi
+  return 0
 }
 
 # newest release starting with a prefix: "18" or "18.11"
@@ -297,6 +444,8 @@ detect_installed() {
         *Enterprise*) INSTALLED_EDITION=enterprise ;;
         *) INSTALLED_EDITION=community ;;
       esac
+    else
+      warn "found $(command -v teleport) but couldn't read its version, so it's ignored."
     fi
   fi
   if check_exists tsh; then
@@ -304,6 +453,9 @@ detect_installed() {
     line=$(tsh version --client 2>/dev/null | head -1)
     [ -n "$line" ] || line=$(tsh version 2>/dev/null | head -1)
     TSH_VERSION=$(extract_version "$line")
+    if [ -z "$TSH_VERSION" ]; then
+      warn "found $(command -v tsh) but couldn't read its version, so it's ignored."
+    fi
   fi
 }
 
@@ -315,13 +467,37 @@ normalize_proxy() {
   echo "${p%%/*}"
 }
 
-# the version a proxy reports at /webapi/find
+# proxy_version PROXY: sets PROXY_VERSION to the version the proxy reports at
+# /webapi/find. On failure returns 1 and sets PROXY_ERROR.
 proxy_version() {
-  local json ver
-  json=$(curl -fsS --max-time 15 "https://$(normalize_proxy "$1")/webapi/find" 2>/dev/null) || return 1
-  ver=$(printf '%s' "$json" | LC_ALL=C grep -oE '"server_version": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-  [ -n "$ver" ] || return 1
-  echo "$ver"
+  local host url ver
+  PROXY_VERSION=""
+  PROXY_ERROR=""
+  host=$(normalize_proxy "$1")
+  if [ -z "$host" ]; then
+    PROXY_ERROR="'$1' isn't a proxy address"
+    return 1
+  fi
+  url="https://$host/webapi/find"
+  if ! http_get "$url" "$WORKDIR/find.json" 15; then
+    case $HTTP_CODE in
+      404) PROXY_ERROR="$url answered HTTP 404. Is $host a Teleport proxy?" ;;
+      ?*) PROXY_ERROR="$url answered $HTTP_ERROR." ;;
+      *) PROXY_ERROR="couldn't reach $url: $HTTP_ERROR" ;;
+    esac
+    return 1
+  fi
+  ver=$(tr '\r\n' '  ' < "$WORKDIR/find.json" | LC_ALL=C grep -oE "\"server_version\"$S:$S\"[^\"]*\"" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+  if [ -z "$ver" ]; then
+    PROXY_ERROR="$url didn't return a Teleport version (it starts: $(file_start "$WORKDIR/find.json" 60)). Is $host a Teleport proxy?"
+    return 1
+  fi
+  ver=$(normalize_version "$ver")
+  if ! is_version "$ver"; then
+    PROXY_ERROR="$url returned a version this script doesn't understand: '$ver'"
+    return 1
+  fi
+  PROXY_VERSION=$ver
 }
 
 # the proxy tsh would use: $TELEPORT_PROXY, then the current tsh profile
@@ -447,12 +623,15 @@ $merged
 EOF
 }
 
-# show_versions: the installed version, the cluster and the upgrades available
+# show_versions: the installed version, the cluster and the upgrades
+# available. Sets CUR, CLUSTER_VER and RELEASES_OK (false when the release
+# list couldn't be read; interactive mode then asks for a version).
 show_versions() {
-  local cur cluster_ver="" cluster="" answer supported="" i nm has_major=false
+  local cluster="" answer supported="" i nm has_major=false
 
   detect_installed
-  cur=${INSTALLED_VERSION:-$TSH_VERSION}
+  CUR=${INSTALLED_VERSION:-$TSH_VERSION}
+  CLUSTER_VER=""
   if ! $edition_set && [ -n "$INSTALLED_EDITION" ]; then
     if [ "$INSTALLED_EDITION" = enterprise ]; then
       enterprise=true
@@ -477,11 +656,18 @@ show_versions() {
   fi
 
   echo "Checking $RELEASES_URL for releases..."
-  fetch_releases || die "couldn't read the list of Teleport releases from $RELEASES_URL. Use --version to install a specific version."
-  for nm in $SUPPORTED_MAJORS; do
-    supported="${supported:+$supported, }v$nm"
-  done
-  echo "Releases:   newest is $LATEST${supported:+; Teleport supports $supported}"
+  RELEASES_OK=true
+  if fetch_releases; then
+    for nm in $SUPPORTED_MAJORS; do
+      supported="${supported:+$supported, }v$nm"
+    done
+    echo "Releases:   newest is $LATEST${supported:+; Teleport supports $supported}"
+  else
+    [ "$mode" = check ] && die "$RELEASES_ERROR"
+    RELEASES_OK=false
+    echo "$PROG: $RELEASES_ERROR" >&2
+    echo "Without the release list there are no recommendations, but you can still enter a version."
+  fi
 
   if [ -n "$proxy" ]; then
     cluster=$proxy
@@ -489,9 +675,9 @@ show_versions() {
     cluster=$(default_proxy)
     if [ "$mode" = interactive ]; then
       if [ -n "$cluster" ]; then
-        read -r -p "Cluster to compare with [$cluster] (Enter to use it, 'none' to skip, or another proxy): " answer
+        ask answer "Cluster to compare with [$cluster] (Enter to use it, 'none' to skip, or another proxy): "
       else
-        read -r -p "Teleport proxy to compare with, e.g. teleport.example.com (Enter to skip): " answer
+        ask answer "Teleport proxy to compare with, e.g. teleport.example.com (Enter to skip): "
       fi
       case $answer in
         "") ;;
@@ -500,33 +686,40 @@ show_versions() {
       esac
     fi
   fi
-  if [ -n "$cluster" ]; then
-    if cluster_ver=$(proxy_version "$cluster"); then
-      echo "Cluster:    $cluster runs $cluster_ver"
-    else
-      echo "Cluster:    couldn't reach https://$(normalize_proxy "$cluster")/webapi/find, so it's left out"
-      cluster_ver=""
+  while [ -n "$cluster" ]; do
+    if proxy_version "$cluster"; then
+      CLUSTER_VER=$PROXY_VERSION
+      echo "Cluster:    $cluster runs $CLUSTER_VER"
+      break
     fi
-  fi
+    echo "Cluster:    $PROXY_ERROR"
+    if [ "$mode" != interactive ]; then
+      echo "            Carrying on without the cluster's version."
+      break
+    fi
+    ask cluster "Another proxy to compare with (Enter to carry on without one): "
+  done
 
-  build_options "$cur" "$cluster_ver"
+  [ "$RELEASES_OK" = true ] || return 0
+
+  build_options "$CUR" "$CLUSTER_VER"
 
   echo ""
-  if [ -n "$cur" ] && ! is_supported_major "$(major_of "$cur")"; then
-    echo "Teleport no longer supports v$(major_of "$cur")."
+  if [ -n "$CUR" ] && ! is_supported_major "$(major_of "$CUR")"; then
+    echo "Teleport no longer supports v$(major_of "$CUR")."
     echo ""
   fi
   if [ ${#OPT_V[@]} -eq 0 ]; then
-    if [ -n "$cluster_ver" ]; then
-      echo "Nothing to upgrade: $cur is the newest release for your cluster."
+    if [ -n "$CLUSTER_VER" ]; then
+      echo "Nothing to upgrade: $CUR is the newest release for your cluster."
     else
-      echo "Nothing to upgrade: $cur is the newest release."
+      echo "Nothing to upgrade: $CUR is the newest release."
     fi
     return 0
   fi
 
-  if [ -n "$cur" ]; then
-    echo "Upgrades for $(edition_name) $cur:"
+  if [ -n "$CUR" ]; then
+    echo "Upgrades for $(edition_name) $CUR:"
   else
     echo "Versions of $(edition_name) to install:"
   fi
@@ -538,56 +731,113 @@ show_versions() {
     esac
     i=$((i + 1))
   done
-  if [ -n "$REC" ] && [ -z "$REC_INDEX" ] && [ "$REC" = "$cur" ]; then
+  if [ -n "$REC" ] && [ -z "$REC_INDEX" ] && [ "$REC" = "$CUR" ]; then
     echo ""
-    echo "$cur is already the recommended version."
+    echo "$CUR is already the recommended version."
   fi
   if $has_major; then
     echo ""
     echo "tsh and tctl can be one major version older than the cluster, but not newer."
-    if [ -z "$cluster_ver" ]; then
+    if [ -z "$CLUSTER_VER" ]; then
       echo "Check your cluster's version before a major upgrade, or pass --proxy."
     fi
   fi
   return 0
 }
 
+# ask_version [DEFAULT]: ask for a version to install and set PICKED. q, or
+# Enter with no default, quits.
+ask_version() {
+  local def=$1 v
+  while :; do
+    if [ -n "$def" ]; then
+      ask v "Version to install [$def] (q to quit): "
+    else
+      ask v "Version to install, e.g. 18.11.16 (q to quit): "
+    fi
+    v=${v:-$def}
+    case $v in
+      ""|q|Q|quit) exit 0 ;;
+    esac
+    v=$(normalize_version "$v")
+    if is_version "$v"; then
+      break
+    fi
+    echo "'$v' isn't a Teleport version, expected something like 18.11.16"
+  done
+  if [ "$RELEASES_OK" = true ] && ! printf '%s\n' "$RELEASES" | grep -qxF "$v"; then
+    echo "Note: $v isn't in the list of published releases; the CDN check will confirm whether it exists."
+  fi
+  PICKED=$v
+}
+
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
 
-# check a package exists on the CDN
+# checkurl URL DESCRIPTION: check a package exists on the CDN
 checkurl() {
-  local code
-  code=$(curl -sI -o /dev/null -w '%{http_code}' "$1")
-  [ "$code" = 200 ] || die "$1 unavailable (HTTP $code). $2. Check version"
+  local code rc
+  : > "$WORKDIR/curl.err"
+  code=$(curl -sS -I -L --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 \
+    -o /dev/null -w '%{http_code}' "$1" 2>"$WORKDIR/curl.err")
+  rc=$?
+  [ $rc -eq 0 ] || die "couldn't check $1: $(curl_reason $rc)"
+  case $code in
+    200) ;;
+    403|404) die "$1 doesn't exist (HTTP $code). $2. Check version" ;;
+    *) die "$1 answered HTTP $code. $2." ;;
+  esac
   echo "Confirmed URL $1. $2."
 }
 
-# fetch a .sha256 file and set SIG to the checksum in it
+# fetch_checksum URL DESCRIPTION: fetch a .sha256 file and set SIG to the
+# checksum in it
 fetch_checksum() {
-  SIG=$(curl -fsS "$1" 2>/dev/null | awk '{ print $1; exit }')
-  [[ $SIG =~ ^[0-9a-f]{64}$ ]] || die "$1 unavailable. $2. Check version"
+  local file=$WORKDIR/checksum
+  if ! http_get "$1" "$file" 30; then
+    case $HTTP_CODE in
+      403|404) die "$1 doesn't exist (HTTP $HTTP_CODE). $2. Check version" ;;
+      ?*) die "$1 answered $HTTP_ERROR. $2." ;;
+      *) die "couldn't download $1: $HTTP_ERROR" ;;
+    esac
+  fi
+  SIG=$(awk '{ print $1; exit }' "$file" | tr 'A-F' 'a-f')
+  [[ $SIG =~ ^[0-9a-f]{64}$ ]] || die "$1 doesn't contain a SHA-256 checksum (it starts: $(file_start "$file" 80))"
   echo "Confirmed $1. $2."
 }
 
 # install_pkg PKG DESCRIPTION EXPECTED_SHA256
 install_pkg() {
-  local pkg=$1 desc=$2 sig=$3 file_sig
+  local pkg=$1 desc=$2 sig=$3 file=$WORKDIR/$1 file_sig rc hint
   echo "Downloading $desc pkg to $WORKDIR"
-  curl -fL --progress-bar -o "$WORKDIR/$pkg" "$CDN_URL/$pkg" || die "download failed: $CDN_URL/$pkg"
+  # give up on a download that stays under 1 KB/s for a minute
+  curl -fL --progress-bar --connect-timeout 15 --retry 3 --retry-delay 2 \
+    --speed-limit 1024 --speed-time 60 -o "$file" "$CDN_URL/$pkg"
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    case $rc in
+      22) die "couldn't download $CDN_URL/$pkg: the CDN returned an error (see above)" ;;
+      28) die "couldn't download $CDN_URL/$pkg: it stalled or timed out" ;;
+    esac
+    hint=$(curl_hint $rc)
+    die "couldn't download $CDN_URL/$pkg: curl exit code $rc${hint:+, $hint} (see above)"
+  fi
+  [ -s "$file" ] || die "the download of $CDN_URL/$pkg is empty"
+
   if [ "$checksum" = true ]; then
-    file_sig=$(shasum -a 256 "$WORKDIR/$pkg" | awk '{ print $1 }')
+    file_sig=$(shasum -a 256 "$file" | awk '{ print $1 }')
+    [ -n "$file_sig" ] || die "couldn't work out the checksum of $file"
     if [ "$sig" != "$file_sig" ]; then
       echo "Mismatch in checksums for $pkg" >&2
       echo "Expected:  $sig" >&2
       echo "File:      $file_sig" >&2
-      exit 1
+      die "not installing $pkg: the download doesn't match its published checksum"
     fi
     echo "Checksum confirmed"
   fi
-  echo "Install $desc: sudo installer -pkg $WORKDIR/$pkg -target /"
-  sudo installer -pkg "$WORKDIR/$pkg" -target / || die "installer failed for $pkg"
+  echo "Install $desc: sudo installer -pkg $file -target /"
+  sudo installer -pkg "$file" -target / || die "installer failed for $pkg"
 }
 
 install_version() {
@@ -628,9 +878,6 @@ install_version() {
     return 0
   fi
 
-  WORKDIR=$(mktemp -d) || die "couldn't create a temporary directory"
-  trap 'rm -rf "$WORKDIR"' EXIT
-
   install_pkg "$tel_pkg" "Teleport $v" "$tel_sig"
   echo "Teleport version available:"
   teleport version
@@ -648,7 +895,7 @@ install_version() {
 
   echo " "
   echo "Successful install. Removing pkg files"
-  rm -rf "$WORKDIR"
+  rm -f "$WORKDIR"/*.pkg
 
   echo "Install complete of version: $v!"
 }
@@ -661,7 +908,8 @@ case $mode in
   install)
     if [ -n "$proxy" ]; then
       echo "Proxy is $proxy"
-      version=$(proxy_version "$proxy") || die "couldn't read the Teleport version from https://$(normalize_proxy "$proxy")/webapi/find"
+      proxy_version "$proxy" || die "$PROXY_ERROR"
+      version=$PROXY_VERSION
       echo "Installing to match $proxy version $version enterprise version: $enterprise"
       if ! is_stable "$version"; then
         echo "Note: $version isn't a published release, so it's probably not on the CDN."
@@ -681,60 +929,54 @@ case $mode in
 
   interactive)
     show_versions
-    detected_cur=${INSTALLED_VERSION:-$TSH_VERSION}
     echo ""
-    echo "  m) enter a version"
-    echo "  q) quit"
-    if [ -n "$REC_INDEX" ]; then
-      default=$REC_INDEX
+    PICKED=""
+    if [ "$RELEASES_OK" = true ]; then
+      echo "  m) enter a version"
+      echo "  q) quit"
+      default=${REC_INDEX:-q}
+      while [ -z "$PICKED" ]; do
+        ask choice "Choose [$default]: "
+        choice=${choice:-$default}
+        case $choice in
+          q|Q|quit)
+            exit 0
+            ;;
+          m|M)
+            ask_version ""
+            ;;
+          *[!0-9]*)
+            echo "Pick a number from the list, m or q."
+            ;;
+          *)
+            if [ "$choice" -ge 1 ] && [ "$choice" -le ${#OPT_V[@]} ]; then
+              PICKED=${OPT_V[$((choice - 1))]}
+            else
+              echo "Pick a number from the list, m or q."
+            fi
+            ;;
+        esac
+      done
     else
-      default=q
+      # no release list: offer the cluster's version if it's a release
+      default=""
+      is_stable "$CLUSTER_VER" && default=$CLUSTER_VER
+      ask_version "$default"
     fi
-    while :; do
-      read -r -p "Choose [$default]: " choice
-      choice=${choice:-$default}
-      case $choice in
-        q|Q|quit)
-          exit 0
-          ;;
-        m|M)
-          read -r -p "Version to install: " picked
-          picked=$(normalize_version "$picked")
-          if ! is_version "$picked"; then
-            echo "'$picked' isn't a Teleport version, expected something like 18.11.16"
-            continue
-          fi
-          if ! printf '%s\n' "$RELEASES" | grep -qxF "$picked"; then
-            echo "Note: $picked isn't in the list of published releases; the CDN check will confirm whether it exists."
-          fi
-          break
-          ;;
-        *[!0-9]*|"")
-          echo "Pick a number from the list, m or q."
-          ;;
-        *)
-          if [ "$choice" -ge 1 ] && [ "$choice" -le ${#OPT_V[@]} ]; then
-            picked=${OPT_V[$((choice - 1))]}
-            break
-          fi
-          echo "Pick a number from the list, m or q."
-          ;;
-      esac
-    done
 
-    if [ -n "$detected_cur" ] && newer_than "$detected_cur" "$picked"; then
-      echo "Note: $picked is older than the installed $detected_cur, so this is a downgrade."
+    if [ -n "$CUR" ] && newer_than "$CUR" "$PICKED"; then
+      echo "Note: $PICKED is older than the installed $CUR, so this is a downgrade."
     fi
     if [ "$dry_run" = true ]; then
-      prompt="Check $(edition_name) $picked (dry run, nothing is installed)? [Y/n] "
+      prompt="Check $(edition_name) $PICKED (dry run, nothing is installed)? [Y/n] "
     else
-      prompt="Install $(edition_name) $picked? The installer runs with sudo. [Y/n] "
+      prompt="Install $(edition_name) $PICKED? The installer runs with sudo. [Y/n] "
     fi
-    read -r -p "$prompt" answer
+    ask answer "$prompt"
     case $answer in
       [nN]*) exit 0 ;;
     esac
     echo ""
-    install_version "$picked"
+    install_version "$PICKED"
     ;;
 esac

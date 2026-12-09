@@ -113,4 +113,22 @@ Options take their value either as the next argument or after `=`, for example `
 
 The older forms still work, so existing scripts don't need to change: `-e true|false`, `-c true|false` and `-i true|false`. `-i` followed by `true` or `false` is the old tsh-pkg option. `-i` on its own starts interactive mode.
 
+## When something goes wrong
+
+Every download and lookup reports what failed and stops with a non-zero exit code. Nothing is installed after a failure, and the temporary download directory is removed however the script ends, including Ctrl-C.
+
+- **Release list:** says whether goteleport.com couldn't be reached (DNS, refused connection, timeout or TLS), answered with an HTTP error, returned an empty page, or returned something that isn't the download page, such as a captive portal. It also says when the page's release data has changed format or is missing its versions. `--check` stops. Interactive mode carries on without recommendations and lets you type a version, defaulting to your cluster's version.
+- **Proxy:** says whether the proxy couldn't be reached, had a TLS problem, isn't a Teleport proxy, or reported a version the script doesn't understand. `--proxy` installs stop. Interactive mode asks for another proxy, and `--check` carries on without the cluster.
+- **Packages:** says whether a package or checksum doesn't exist for that version, the CDN couldn't be reached, the checksum file isn't a SHA-256, or the download failed part way, stalled, came back empty or doesn't match its checksum.
+- **Prompts:** at end of input (Ctrl-D) interactive mode stops. It doesn't take the default answer.
+
+Short requests retry transient failures twice. Package downloads retry three times, and give up if they stay under 1 KB/s for a minute.
+
+## Environment
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `INSTALLTELMAC_RELEASES_URL` | `https://goteleport.com/download/` | Page to read the release list from |
+| `INSTALLTELMAC_CDN_URL` | `https://cdn.teleport.dev` | Where to download packages and checksums from |
+
 Installing a `.pkg` needs sudo.
