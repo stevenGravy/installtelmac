@@ -39,7 +39,7 @@ Interactive mode:
 1. Shows the Teleport version and edition you have installed.
 2. Reads the official list of releases from the [Teleport download page](https://goteleport.com/download/), including which major versions are still supported.
 3. Asks which cluster to compare with. It suggests the one from `$TELEPORT_PROXY` or your current `tsh` profile. Press Enter to use it, type another proxy address, or type `none`.
-4. Lists the upgrades: the latest patch of your minor version, the latest release of your major version, the latest release of each newer major version, and the release that matches your cluster. It marks one as recommended.
+4. Lists the upgrades: the latest patch of your minor version, the latest release of your major version, the latest release of each newer major version, and the release that matches your cluster. It marks one as recommended. Only versions newer than what's installed are listed, because the macOS installer can't downgrade Teleport.
 5. Installs the one you pick. You can also type in a version.
 
 ```
@@ -61,7 +61,18 @@ tsh and tctl can be one major version older than the cluster, but not newer.
 Choose [1]:
 ```
 
-The recommendation follows your cluster's major version, because `tsh` and `tctl` must not be on a newer major version than the cluster. If the cluster runs a dev or release-candidate build, which isn't on the CDN, it recommends the newest release of that major version instead. Without a cluster, it recommends the latest release of your current major version, or the next supported major version if yours is no longer supported.
+The recommendation follows your cluster's major version, because `tsh` and `tctl` must not be on a newer major version than the cluster. If the cluster runs a dev or release-candidate build, which isn't on the CDN, it recommends the newest release of that major version instead. Without a cluster, it recommends the latest release of your current major version, or the next supported major version if yours is no longer supported. If you're already on or past your cluster's version, nothing is recommended.
+
+### Downgrades
+
+The macOS installer can't downgrade Teleport. It won't replace `tsh.app` or `tctl.app` with an older version, so an older install would leave the newer `tsh` in place. So the script never offers an older version. If you ask for one with `--version`, `--proxy` or by typing it in, it stops before downloading anything and prints the commands to [uninstall Teleport](https://goteleport.com/docs/installation/uninstall-teleport/) first:
+
+```bash
+sudo rm -f /usr/local/bin/tbot /usr/local/bin/tctl /usr/local/bin/teleport /usr/local/bin/tsh /usr/local/bin/fdpass-teleport /usr/local/bin/teleport-update
+sudo rm -rf /Applications/tsh.app /Applications/tctl.app
+```
+
+Then run the script again. It compares against the newest of `teleport`, `tsh`, `tsh.app` and `tctl.app`, so a leftover newer `tsh.app` still counts. Reinstalling the version you already have is allowed.
 
 ### Check for upgrades without installing
 
@@ -130,5 +141,6 @@ Short requests retry transient failures twice. Package downloads retry three tim
 | --- | --- | --- |
 | `INSTALLTELMAC_RELEASES_URL` | `https://goteleport.com/download/` | Page to read the release list from |
 | `INSTALLTELMAC_CDN_URL` | `https://cdn.teleport.dev` | Where to download packages and checksums from |
+| `INSTALLTELMAC_APPS_DIR` | `/Applications` | Where to look for `tsh.app` and `tctl.app`. Only useful for testing |
 
 Installing a `.pkg` needs sudo.

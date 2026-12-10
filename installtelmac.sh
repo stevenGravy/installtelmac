@@ -14,6 +14,9 @@ CDN_URL=${CDN_URL%/}
 # The download page embeds the official list of releases, grouped by major
 # version. GitHub releases and tags lag behind it, so they aren't used.
 RELEASES_URL=${INSTALLTELMAC_RELEASES_URL:-https://goteleport.com/download/}
+# where the pkgs put tsh.app and tctl.app (overridable for testing)
+APPS_DIR=${INSTALLTELMAC_APPS_DIR:-/Applications}
+UNINSTALL_DOCS=https://goteleport.com/docs/installation/uninstall-teleport/
 # optional whitespace, used in the JSON patterns
 S='[[:space:]]*'
 
@@ -336,8 +339,29 @@ ver_num() {
   echo $(( 10#$1 * 1000000 + 10#$2 * 1000 + 10#$3 ))
 }
 
+# newer_than A B: true if version A is newer than B. A pre-release such as
+# 19.0.3-rc.1 or 19.0.3-dev is older than 19.0.3 itself.
 newer_than() {
-  [ -n "$1" ] && [ -n "$2" ] && [ "$(ver_num "$1")" -gt "$(ver_num "$2")" ]
+  local a b
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  a=$(ver_num "$1")
+  b=$(ver_num "$2")
+  [ "$a" -gt "$b" ] && return 0
+  [ "$a" -lt "$b" ] && return 1
+  # same numbers: only a release beats a pre-release
+  [ "$1" = "${1%%-*}" ] && [ "$2" != "${2%%-*}" ]
+}
+
+# the newest of the versions given, ignoring empty ones
+newest_of() {
+  local best="" v
+  for v in "$@"; do
+    [ -n "$v" ] || continue
+    if [ -z "$best" ] || newer_than "$v" "$best"; then
+      best=$v
+    fi
+  done
+  echo "$best"
 }
 
 # pull a version out of "Teleport Enterprise v18.11.16 git:..."
@@ -430,12 +454,16 @@ is_supported_major() {
   return 1
 }
 
-# Sets INSTALLED_VERSION, INSTALLED_EDITION and TSH_VERSION, empty if missing.
+# Sets INSTALLED_VERSION, INSTALLED_EDITION and TSH_VERSION, the versions of
+# tsh.app and tctl.app (TSH_APP_VERSION, TCTL_APP_VERSION), and
+# NEWEST_INSTALLED, the newest of them. Each is empty if missing.
 detect_installed() {
   local line
   INSTALLED_VERSION=""
   INSTALLED_EDITION=""
   TSH_VERSION=""
+  TSH_APP_VERSION=$(app_version "$APPS_DIR/tsh.app")
+  TCTL_APP_VERSION=$(app_version "$APPS_DIR/tctl.app")
   if check_exists teleport; then
     line=$(teleport version 2>/dev/null | head -1)
     INSTALLED_VERSION=$(extract_version "$line")
@@ -457,6 +485,32 @@ detect_installed() {
       warn "found $(command -v tsh) but couldn't read its version, so it's ignored."
     fi
   fi
+  NEWEST_INSTALLED=$(newest_of "$INSTALLED_VERSION" "$TSH_VERSION" "$TSH_APP_VERSION" "$TCTL_APP_VERSION")
+}
+
+# the version of an app bundle such as tsh.app, or nothing
+app_version() {
+  local v
+  [ -d "$1" ] || return 0
+  v=$(defaults read "$1/Contents/Info" CFBundleShortVersionString 2>/dev/null)
+  v=$(normalize_version "$v")
+  if is_version "$v"; then
+    echo "$v"
+  else
+    warn "found $1 but couldn't read its version, so it's ignored."
+  fi
+}
+
+# downgrade_error VERSION: stop, because VERSION is older than what's installed
+downgrade_error() {
+  {
+    echo "$PROG: can't install $1: $NEWEST_INSTALLED is installed, and the macOS installer can't downgrade Teleport."
+    echo "To install an older version, uninstall Teleport first ($UNINSTALL_DOCS):"
+    echo "  sudo rm -f /usr/local/bin/tbot /usr/local/bin/tctl /usr/local/bin/teleport /usr/local/bin/tsh /usr/local/bin/fdpass-teleport /usr/local/bin/teleport-update"
+    echo "  sudo rm -rf $APPS_DIR/tsh.app $APPS_DIR/tctl.app"
+    echo "then run $PROG again."
+  } >&2
+  exit 1
 }
 
 # https://teleport.example.com:443/ -> teleport.example.com:443
@@ -523,10 +577,10 @@ edition_name() {
 
 # build_options CURRENT CLUSTER_VERSION
 # Fills OPT_V (versions) and OPT_L (labels), oldest first, and sets REC (the
-# recommended version) and REC_INDEX (its 1-based menu number, empty if
-# it isn't an upgrade). Options are the latest patch of the current minor,
-# the latest release of the current major, the latest of each newer
-# supported major, and the release that matches the cluster.
+# recommended version, empty if none) and REC_INDEX (its 1-based menu
+# number). Options are the latest patch of the current minor, the latest
+# release of the current major, the latest of each newer supported major,
+# and the release that matches the cluster. All are newer than CURRENT.
 build_options() {
   local cur=$1 cluster_ver=$2 cands="" cm="" m="" minor="" v label nm majors merged
   OPT_V=()
@@ -568,6 +622,11 @@ build_options() {
     cands="$cands$v|$label"$'\n'
   done
 
+  # The release that matches the cluster, if it's an upgrade. The macOS
+  # installer can't downgrade, so nothing older than what's installed is
+  # offered. CLUSTER_POS is behind, same or ahead: where the installed
+  # version stands against the cluster's release.
+  CLUSTER_POS=""
   if [ -n "$cluster_ver" ]; then
     if is_stable "$cluster_ver"; then
       v=$cluster_ver
@@ -578,17 +637,19 @@ build_options() {
       label="newest release in your cluster's major (v$cm)"
     fi
     if [ -n "$v" ]; then
-      REC=$v
-      if [ "$v" != "$cur" ]; then
-        if [ -n "$cur" ] && newer_than "$cur" "$v"; then
-          label="$label (older than what's installed)"
-        fi
+      if [ -z "$cur" ] || newer_than "$v" "$cur"; then
+        CLUSTER_POS=behind
+        REC=$v
         cands="$cands$v|$label"$'\n'
+      elif newer_than "$cur" "$v"; then
+        CLUSTER_POS=ahead
+      else
+        CLUSTER_POS=same
       fi
     fi
   fi
 
-  if [ -z "$REC" ]; then
+  if [ -z "$REC" ] && [ -z "$CLUSTER_POS" ]; then
     if [ -z "$cur" ]; then
       REC=$LATEST
     elif is_supported_major "$m"; then
@@ -601,6 +662,10 @@ build_options() {
           break
         fi
       done
+    fi
+    # only ever recommend an upgrade
+    if [ -n "$cur" ] && ! newer_than "$REC" "$cur"; then
+      REC=""
     fi
   fi
 
@@ -630,7 +695,9 @@ show_versions() {
   local cluster="" answer supported="" i nm has_major=false
 
   detect_installed
-  CUR=${INSTALLED_VERSION:-$TSH_VERSION}
+  # upgrades are measured from the newest installed piece, since the
+  # installer can't take any of them backwards
+  CUR=$NEWEST_INSTALLED
   CLUSTER_VER=""
   if ! $edition_set && [ -n "$INSTALLED_EDITION" ]; then
     if [ "$INSTALLED_EDITION" = enterprise ]; then
@@ -651,8 +718,16 @@ show_versions() {
     fi
   elif [ -n "$TSH_VERSION" ]; then
     echo "Installed:  tsh $TSH_VERSION (no teleport binary found)"
+  elif [ -n "$CUR" ]; then
+    echo "Installed:  no teleport or tsh found on your PATH"
   else
     echo "Installed:  Teleport isn't installed"
+  fi
+  if [ -n "$TSH_APP_VERSION" ] && [ "$TSH_APP_VERSION" != "${INSTALLED_VERSION:-$TSH_VERSION}" ]; then
+    echo "            $APPS_DIR/tsh.app is $TSH_APP_VERSION"
+  fi
+  if [ -n "$TCTL_APP_VERSION" ] && [ "$TCTL_APP_VERSION" != "${INSTALLED_VERSION:-$TSH_VERSION}" ]; then
+    echo "            $APPS_DIR/tctl.app is $TCTL_APP_VERSION"
   fi
 
   echo "Checking $RELEASES_URL for releases..."
@@ -710,11 +785,11 @@ show_versions() {
     echo ""
   fi
   if [ ${#OPT_V[@]} -eq 0 ]; then
-    if [ -n "$CLUSTER_VER" ]; then
-      echo "Nothing to upgrade: $CUR is the newest release for your cluster."
-    else
-      echo "Nothing to upgrade: $CUR is the newest release."
-    fi
+    case $CLUSTER_POS in
+      ahead) echo "Nothing to upgrade: $CUR is installed and your cluster runs $CLUSTER_VER." ;;
+      same) echo "Nothing to upgrade: $CUR is the newest release for your cluster." ;;
+      *) echo "Nothing to upgrade: $CUR is the newest release." ;;
+    esac
     return 0
   fi
 
@@ -731,10 +806,16 @@ show_versions() {
     esac
     i=$((i + 1))
   done
-  if [ -n "$REC" ] && [ -z "$REC_INDEX" ] && [ "$REC" = "$CUR" ]; then
-    echo ""
-    echo "$CUR is already the recommended version."
-  fi
+  case $CLUSTER_POS in
+    ahead)
+      echo ""
+      echo "Nothing is recommended: $CUR is already past your cluster's $CLUSTER_VER."
+      ;;
+    same)
+      echo ""
+      echo "Nothing is recommended: $CUR already matches your cluster."
+      ;;
+  esac
   if $has_major; then
     echo ""
     echo "tsh and tctl can be one major version older than the cluster, but not newer."
@@ -748,22 +829,27 @@ show_versions() {
 # ask_version [DEFAULT]: ask for a version to install and set PICKED. q, or
 # Enter with no default, quits.
 ask_version() {
-  local def=$1 v
+  local def=$1 v example=${LATEST:-${CUR:-18.11.16}}
   while :; do
     if [ -n "$def" ]; then
       ask v "Version to install [$def] (q to quit): "
     else
-      ask v "Version to install, e.g. 18.11.16 (q to quit): "
+      ask v "Version to install, e.g. $example (q to quit): "
     fi
     v=${v:-$def}
     case $v in
       ""|q|Q|quit) exit 0 ;;
     esac
     v=$(normalize_version "$v")
-    if is_version "$v"; then
-      break
+    if ! is_version "$v"; then
+      echo "'$v' isn't a Teleport version, expected something like 18.11.16"
+      continue
     fi
-    echo "'$v' isn't a Teleport version, expected something like 18.11.16"
+    if [ -n "$CUR" ] && newer_than "$CUR" "$v"; then
+      echo "$v is older than the installed $CUR, and the macOS installer can't downgrade Teleport. Enter $CUR or newer."
+      continue
+    fi
+    break
   done
   if [ "$RELEASES_OK" = true ] && ! printf '%s\n' "$RELEASES" | grep -qxF "$v"; then
     echo "Note: $v isn't in the list of published releases; the CDN check will confirm whether it exists."
@@ -849,6 +935,13 @@ install_version() {
   fi
   tel_pkg="teleport$ent-$v.pkg"
   tsh_pkg="tsh-$v.pkg"
+
+  # The installer won't replace tsh.app or tctl.app with an older version,
+  # so an older install would leave the newer tsh in place.
+  detect_installed
+  if [ -n "$NEWEST_INSTALLED" ] && newer_than "$NEWEST_INSTALLED" "$v"; then
+    downgrade_error "$v"
+  fi
 
   echo "Validating files for install"
   if [ "$checksum" = true ]; then
@@ -958,15 +1051,15 @@ case $mode in
         esac
       done
     else
-      # no release list: offer the cluster's version if it's a release
+      # no release list: offer the cluster's version if it's a release and
+      # an upgrade
       default=""
-      is_stable "$CLUSTER_VER" && default=$CLUSTER_VER
+      if is_stable "$CLUSTER_VER" && { [ -z "$CUR" ] || newer_than "$CLUSTER_VER" "$CUR"; }; then
+        default=$CLUSTER_VER
+      fi
       ask_version "$default"
     fi
 
-    if [ -n "$CUR" ] && newer_than "$CUR" "$PICKED"; then
-      echo "Note: $PICKED is older than the installed $CUR, so this is a downgrade."
-    fi
     if [ "$dry_run" = true ]; then
       prompt="Check $(edition_name) $PICKED (dry run, nothing is installed)? [Y/n] "
     else
